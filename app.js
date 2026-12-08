@@ -1968,6 +1968,17 @@ const VIEWS = {
           <button type="button" class="btn" data-action="import">バックアップから復元</button>
         </div>
       </section>
+      <section class="card">
+        <h2>家族と分担して記録する</h2>
+        <p class="muted small" style="margin-top:0">留守のあいだ家族に記録してもらい、あとで1つにまとめられます。<br>
+        ① 出かける前：上の「バックアップを保存」をして家族に送り、家族のスマホで「バックアップから復元」してもらう<br>
+        ② 帰ってきたら：家族のスマホで「期間を決めて書き出す」で留守の期間を選び、ファイルを送ってもらう<br>
+        ③ 自分のスマホで「家族の記録を取り込む」を押してそのファイルを選ぶ（今のデータは消えません）</p>
+        <div class="btn-row">
+          <button type="button" class="btn" data-action="export-part">📤 期間を決めて書き出す</button>
+          <button type="button" class="btn" data-action="merge">📥 家族の記録を取り込む</button>
+        </div>
+      </section>
       <p class="muted small">このアプリは記録用です。気になる症状があるときは、早めに動物病院へ相談してください。</p>`;
   },
 };
@@ -2245,6 +2256,122 @@ async function importData(file) {
   }
 }
 
+/* ---------- 家族と分担：期間を決めて書き出す／取り込んで合わせる ---------- */
+
+function partialExportForm() {
+  openForm({
+    title: '期間を決めて書き出す',
+    fields: [
+      { type: 'custom', html: '<p class="muted small" style="margin-top:0">選んだ期間の記録（写真を含む）だけをファイルにします。できたファイルを LINE などで送ってください。受け取った人は「家族の記録を取り込む」で今のデータに足せます。</p>' },
+      { name: 'from', label: '最初の日', type: 'date', required: true, max: todayStr(), value: addDays(todayStr(), -6) },
+      { name: 'to', label: '最後の日', type: 'date', required: true, max: todayStr(), value: todayStr() },
+    ],
+    onSubmit(v) {
+      if (!isDate(v.from) || !isDate(v.to)) { toast('日付を入れてください'); return false; }
+      if (v.from > v.to) { toast('最初の日が最後の日より後になっています'); return false; }
+      exportPartial(v.from, v.to);
+    },
+  });
+}
+
+async function exportPartial(from, to) {
+  const inRange = (r) => r.date >= from && r.date <= to;
+  const part = {
+    version: 1, kind: 'wan-health-partial', from, to,
+    dogs: state.dogs, activeDogId: state.activeDogId, meds: state.meds, labRefs: state.labRefs,
+    weights: state.weights.filter(inRange), logs: state.logs.filter(inRange),
+    cares: state.cares.filter(inRange), labs: state.labs.filter(inRange),
+    medDone: Object.fromEntries(Object.entries(state.medDone).filter(([k]) => { const d = k.split('|')[1]; return d >= from && d <= to; })),
+  };
+  const photos = {};
+  try {
+    for (const id of referencedPhotoIds(part)) {
+      const b = await photoGet(id);
+      if (b) photos[id] = await blobToDataUrl(b);
+    }
+  } catch (e) {
+    console.error(e);
+    toast('写真を読み出せなかったため、書き出しを中止しました');
+    return;
+  }
+  const blob = new Blob([JSON.stringify({ ...part, photos })], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `wan-health-kazoku-${from}_${to}.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  toast('書き出しました');
+}
+
+// 今のデータは消さずに、ファイルの中の「まだない記録」だけを足す
+async function mergeData(file) {
+  try {
+    const raw = JSON.parse(await file.text());
+    if (!raw || !Array.isArray(raw.dogs)) throw new Error('形式が違います');
+    const inc = normalize(raw);
+    if (!inc.dogs.length) throw new Error('犬のデータがありません');
+    const src = raw.photos && typeof raw.photos === 'object' ? raw.photos : {};
+    const blobOf = (id) => (Object.prototype.hasOwnProperty.call(src, id) ? dataUrlToBlob(src[id]) : null);
+
+    // 犬の対応づけ：同じID → 同じ名前 → 新しく追加
+    const dogMap = {}, newDogs = [];
+    for (const d of inc.dogs) {
+      const same = state.dogs.find((x) => x.id === d.id) || state.dogs.find((x) => x.name === d.name);
+      if (same) dogMap[d.id] = same.id;
+      else { dogMap[d.id] = d.id; newDogs.push(d); }
+    }
+    const fix = (r) => ({ ...r, dogId: dogMap[r.dogId] });
+    const has = (list, id) => list.some((x) => x.id === id);
+
+    const meds = inc.meds.map(fix).filter((m) => !has(state.meds, m.id));
+    const logs = inc.logs.map(fix).filter((l) => !has(state.logs, l.id)).map((l) => ({ ...l, videoIds: [] }));
+    const cares = inc.cares.map(fix).filter((c) => !has(state.cares, c.id));
+    const labs = inc.labs.map(fix).filter((l) => !has(state.labs, l.id));
+    // 体重は1日1件。同じ日にあれば家族の方を使う（同じ値なら何もしない）
+    const weights = inc.weights.map(fix).filter((w) => !state.weights.some((x) =>
+      x.dogId === w.dogId && x.date === w.date && x.kg === w.kg && x.memo === w.memo));
+    const doses = Object.entries(inc.medDone).filter(([k]) => !Object.prototype.hasOwnProperty.call(state.medDone, k));
+
+    // 足す記録が使う写真だけを用意し、ファイルに入っていない写真への参照は外す
+    const blobs = new Map();
+    const usePhotos = (r) => {
+      r.photoIds = r.photoIds.filter((id) => { const b = blobOf(id); if (b) blobs.set(id, b); return !!b; });
+    };
+    [...logs, ...cares, ...labs].forEach(usePhotos);
+    newDogs.forEach((d) => { const b = d.photoId && blobOf(d.photoId); if (b) blobs.set(d.photoId, b); else d.photoId = ''; });
+
+    const parts = [
+      [newDogs.length, 'わんちゃん'], [logs.length, '日々の記録'], [weights.length, '体重'],
+      [doses.length, 'お薬チェック'], [meds.length, 'お薬の登録'], [cares.length, '予防・通院'], [labs.length, '血液検査'],
+    ].filter(([n]) => n).map(([n, label]) => `・${label} ${n}件`);
+    if (!parts.length) { alert('新しく足す記録はありませんでした（すべて取り込み済みです）。'); return; }
+    const period = isDate(raw.from) && isDate(raw.to) ? `（${raw.from} 〜 ${raw.to} の分）` : '';
+    const note = weights.some((w) => state.weights.some((x) => x.dogId === w.dogId && x.date === w.date))
+      ? '\n\n同じ日の体重は、ファイルの方に置き換えます。' : '';
+    if (!confirm(`次の記録を今のデータに足します${period}。\n\n${parts.join('\n')}${note}\n\n今のデータは消えません。よろしいですか？`)) return;
+
+    for (const [id, b] of blobs) await photoPut(id, b);
+    state.dogs.push(...newDogs);
+    state.meds.push(...meds);
+    state.logs.push(...logs);
+    state.cares.push(...cares);
+    state.labs.push(...labs);
+    for (const w of weights) {
+      state.weights = state.weights.filter((x) => !(x.dogId === w.dogId && x.date === w.date));
+      state.weights.push(has(state.weights, w.id) ? { ...w, id: uid() } : w);
+    }
+    for (const [k, v] of doses) state.medDone[k] = v;
+    for (const [k, ref] of Object.entries(inc.labRefs)) if (!state.labRefs[k]) state.labRefs[k] = ref;
+    if (!state.activeDogId && state.dogs[0]) state.activeDogId = state.dogs[0].id;
+    commit('家族の記録を取り込みました');
+  } catch (e) {
+    console.error(e);
+    alert('ファイルを読み込めませんでした。わんヘルスで書き出したファイルか確認してください。');
+  }
+}
+
 /* ---------- events ---------- */
 
 const ACTIONS = {
@@ -2304,8 +2431,11 @@ const ACTIONS = {
   'bulk-lab': (el, dog) => dog && bulkForm(dog, 'lab'),
   'bulk-care': (el, dog) => dog && bulkForm(dog, 'care'),
   'export': exportData,
-  'import': () => $('#importFile').click(),
+  'import': () => { importMode = 'replace'; $('#importFile').click(); },
+  'export-part': () => partialExportForm(),
+  'merge': () => { importMode = 'merge'; $('#importFile').click(); },
 };
+let importMode = 'replace';
 
 $('#view').addEventListener('click', (e) => {
   const el = e.target.closest('[data-action]');
@@ -2341,7 +2471,7 @@ $('#photoDialog').addEventListener('click', (e) => e.currentTarget.close());
 $('#importFile').addEventListener('change', (e) => {
   const file = e.target.files[0];
   e.target.value = '';
-  if (file) importData(file);
+  if (file) (importMode === 'merge' ? mergeData : importData)(file);
 });
 
 let resizeTimer;
